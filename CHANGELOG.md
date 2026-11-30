@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/clappingmonkey/zuul-mcp/compare/v1.0.1...v1.0.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/mark3labs/mcp-go to v1.7.0 ([#166](https://github.com/clappingmonkey/zuul-mcp/issues/166)) ([f028987](https://github.com/clappingmonkey/zuul-mcp/commit/f028987123544fcba3770b46b1b846c8e5016902))
+
 ## [1.0.1](https://github.com/clappingmonkey/zuul-mcp/compare/v1.0.0...v1.0.1) (2026-11-22)
 
 
