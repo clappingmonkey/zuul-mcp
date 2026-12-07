@@ -2,7 +2,7 @@ module github.com/clappingmonkey/zuul-mcp
 
 go 1.27.4
 
-require github.com/mark3labs/mcp-go v1.7.0
+require github.com/mark3labs/mcp-go v1.8.0
 
 require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
