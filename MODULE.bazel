@@ -17,7 +17,7 @@ bazel_dep(name = "rules_shell", version = "0.10.0")
 
 # Go toolchain
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
-go_sdk.download(version = "1.27.4")
+go_sdk.download(version = "1.27.5")
 
 # Go dependencies - managed via go.mod/go.sum
 go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
