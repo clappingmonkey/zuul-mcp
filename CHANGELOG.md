@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.3](https://github.com/clappingmonkey/zuul-mcp/compare/v1.0.2...v1.0.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **client:** decompress gzip-stored build logs ([#180](https://github.com/clappingmonkey/zuul-mcp/issues/180)) ([6b930b8](https://github.com/clappingmonkey/zuul-mcp/commit/6b930b8240c01789fb95077248890314f7d67f32))
+
 ## [1.0.2](https://github.com/clappingmonkey/zuul-mcp/compare/v1.0.1...v1.0.2) (2026-12-29)
 
 
