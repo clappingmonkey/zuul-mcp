@@ -2,7 +2,9 @@
 package client
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -405,14 +407,22 @@ type BuildLog struct {
 	Truncated bool
 }
 
-// maxLogDownload caps how much is streamed from a log server that ignores
-// Range requests before giving up.
+// maxLogDownload caps how much log text is streamed, after decompression,
+// when the tail cannot be fetched with a Range request.
 const maxLogDownload = 100 << 20
 
 // GetBuildLogs returns at most the last maxBytes of a build's job output.
 // It first fetches the build to get the log URL, then requests only the tail
 // of job-output.txt with a Range request, falling back to streaming the
 // file while keeping only its tail.
+//
+// Some log servers store job-output.txt gzip-compressed and send it that way
+// even though the request asks for identity encoding. A Range of compressed
+// bytes cannot be decoded, so such a log is fetched whole and decompressed
+// while streaming, still keeping only its tail. A log counts as compressed
+// when Content-Encoding says so or the stored file starts with a gzip
+// header; for an undeclared range that does not start at offset 0, the first
+// bytes of the file are fetched separately to check.
 //
 // When the log is cut, output starts at the next line boundary. If the kept
 // tail holds no complete line, the partial line is returned as is.
@@ -445,7 +455,7 @@ func (c *Client) GetBuildLogs(ctx context.Context, tenant, uuid string, maxBytes
 	// One extra byte tells whether the kept tail starts on a line boundary.
 	want := maxBytes + 1
 	tail, atStart, err := c.fetchLogTail(ctx, logURL, want, true, withToken)
-	if errors.Is(err, errRangeNotSatisfiable) {
+	if errors.Is(err, errRangeNotSatisfiable) || errors.Is(err, errCompressedRange) {
 		// Retry without Range; readTail still keeps only the last want bytes.
 		tail, atStart, err = c.fetchLogTail(ctx, logURL, want, false, withToken)
 	}
@@ -462,8 +472,37 @@ func (c *Client) GetBuildLogs(ctx context.Context, tenant, uuid string, maxBytes
 
 var (
 	errRangeNotSatisfiable = errors.New("range not satisfiable")
+	errCompressedRange     = errors.New("range of a compressed log")
 	errLogNotFound         = errors.New("log not found")
 )
+
+// errCompressedLogTooLarge caps the compressed input as well as the
+// decompressed output, so gzip framing that decodes to little or nothing
+// cannot be streamed without bound.
+var errCompressedLogTooLarge = fmt.Errorf("compressed log is larger than %d bytes", maxLogDownload)
+
+// cappedReader reads at most n bytes from r and fails with
+// errCompressedLogTooLarge if r has more.
+type cappedReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.n <= 0 {
+		var probe [1]byte
+		if n, err := c.r.Read(probe[:]); n == 0 {
+			return 0, err
+		}
+		return 0, errCompressedLogTooLarge
+	}
+	if int64(len(p)) > c.n {
+		p = p[:c.n]
+	}
+	n, err := c.r.Read(p)
+	c.n -= int64(n)
+	return n, err
+}
 
 // sendsTokenTo reports whether the Zuul token may be sent to logURL: a token
 // is configured and logURL has the same origin as the Zuul URL.
@@ -483,31 +522,36 @@ func (c *Client) fetchLogTail(ctx context.Context, logURL string, want int64, us
 	if want <= 0 {
 		return nil, false, errors.New("fetching logs: want must be positive")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, logURL, nil)
-	if err != nil {
-		return nil, false, fmt.Errorf("creating log request: %w", err)
-	}
+	rng := ""
 	if useRange {
-		req.Header.Set("Range", fmt.Sprintf("bytes=-%d", want))
+		rng = fmt.Sprintf("bytes=-%d", want)
 	}
-	// Ask for the raw bytes so the Range applies to what is stored.
-	req.Header.Set("Accept-Encoding", "identity")
-
-	client := c.logClient
-	if withToken {
-		req.Header.Set("Authorization", "Bearer "+c.authToken)
-		client = c.authLogClient
-	}
-	resp, err := client.Do(req)
+	resp, err := c.getLog(ctx, logURL, rng, withToken)
 	if err != nil {
-		return nil, false, fmt.Errorf("fetching logs: %w", err)
+		return nil, false, err
 	}
 	defer resp.Body.Close()
 
 	limit := int64(maxLogDownload)
+	br := bufio.NewReader(resp.Body)
 	switch resp.StatusCode {
 	case http.StatusOK:
-		buf, total, err := readTail(resp.Body, want, limit)
+		gz, err := isGzipLog(resp.Header, br, true)
+		if err != nil {
+			return nil, false, err
+		}
+		var body io.Reader = br
+		if gz {
+			zr, err := gzip.NewReader(&cappedReader{r: br, n: limit})
+			if err != nil {
+				return nil, false, fmt.Errorf("fetching logs: decompressing log: %w", err)
+			}
+			defer zr.Close()
+			body = zr
+		}
+		// With gzip, limit and total count decompressed bytes; cappedReader
+		// bounds the compressed bytes.
+		buf, total, err := readTail(body, want, limit)
 		if err != nil {
 			return nil, false, err
 		}
@@ -520,12 +564,31 @@ func (c *Client) fetchLogTail(ctx context.Context, logURL string, want int64, us
 		if err != nil || (size >= 0 && end != size-1) {
 			return nil, false, errors.New("fetching logs: log server returned an invalid Content-Range")
 		}
-		buf, total, err := readTail(resp.Body, want, limit)
+		// Only a range from offset 0 starts with the gzip header; otherwise
+		// an undeclared range needs the start of the file to tell.
+		gz, err := isGzipLog(resp.Header, br, start == 0)
+		if err != nil {
+			return nil, false, err
+		}
+		if gz {
+			return nil, false, errCompressedRange
+		}
+		buf, total, err := readTail(br, want, limit)
 		if err != nil {
 			return nil, false, err
 		}
 		if total != end-start+1 {
 			return nil, false, errors.New("fetching logs: log server sent a body that does not match its Content-Range")
+		}
+		if start > 0 {
+			// Release the connection first: the probe may need it.
+			_ = resp.Body.Close()
+			if gz, err = c.storedLogIsGzip(ctx, logURL, withToken); err != nil {
+				return nil, false, err
+			}
+			if gz {
+				return nil, false, errCompressedRange
+			}
 		}
 		return buf, start+total-int64(len(buf)) == 0, nil
 	case http.StatusRequestedRangeNotSatisfiable:
@@ -542,6 +605,117 @@ func (c *Client) fetchLogTail(ctx context.Context, logURL string, want int64, us
 		// Log storage is not Zuul; do not relay its error page.
 		return nil, false, fmt.Errorf("fetching logs: log server returned status %d", resp.StatusCode)
 	}
+}
+
+// getLog sends a GET for logURL with an optional Range header. It asks for
+// the raw bytes so a Range applies to what is stored. With withToken it sends
+// the Zuul token and stays on logURL's origin.
+func (c *Client) getLog(ctx context.Context, logURL, rng string, withToken bool) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, logURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating log request: %w", err)
+	}
+	if rng != "" {
+		req.Header.Set("Range", rng)
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+
+	client := c.logClient
+	if withToken {
+		req.Header.Set("Authorization", "Bearer "+c.authToken)
+		client = c.authLogClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetching logs: %w", err)
+	}
+	return resp, nil
+}
+
+// storedLogIsGzip fetches the first bytes of logURL and reports whether the
+// stored log is gzip-compressed. It is needed when a suffix Range response
+// neither declares a coding nor starts at the gzip header.
+func (c *Client) storedLogIsGzip(ctx context.Context, logURL string, withToken bool) (bool, error) {
+	resp, err := c.getLog(ctx, logURL, "bytes=0-3", withToken)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	const n = 4
+	switch resp.StatusCode {
+	case http.StatusOK:
+		// The server ignored the Range and sends everything; read only the head.
+		head, err := readHead(resp.Body, n)
+		if err != nil {
+			return false, err
+		}
+		return isGzipLog(resp.Header, bufio.NewReader(bytes.NewReader(head)), true)
+	case http.StatusPartialContent:
+		start, end, size, err := parseContentRange(resp.Header.Get("Content-Range"))
+		if err != nil || start != 0 || end >= n || (size >= 0 && end != min(n, size)-1) {
+			return false, errors.New("fetching logs: log server returned an invalid Content-Range")
+		}
+		// One byte more than the range shows a body that is too long.
+		head, err := readHead(resp.Body, n+1)
+		if err != nil {
+			return false, err
+		}
+		if int64(len(head)) != end+1 {
+			return false, errors.New("fetching logs: log server sent a body that does not match its Content-Range")
+		}
+		return isGzipLog(resp.Header, bufio.NewReader(bytes.NewReader(head)), true)
+	case http.StatusRequestedRangeNotSatisfiable:
+		return false, nil
+	case http.StatusNotFound:
+		return false, errLogNotFound
+	default:
+		return false, fmt.Errorf("fetching logs: log server returned status %d", resp.StatusCode)
+	}
+}
+
+// readHead reads up to n bytes from r. Fewer bytes are returned only when r
+// ends cleanly; a body cut short by the connection is an error.
+func readHead(r io.Reader, n int) ([]byte, error) {
+	head := make([]byte, 0, n)
+	for len(head) < n {
+		m, err := r.Read(head[len(head):n])
+		head = head[:len(head)+m]
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("fetching logs: reading the start of the log: %w", err)
+		}
+	}
+	return head, nil
+}
+
+// isGzipLog reports whether a log response body is gzip-compressed, either
+// declared by Content-Encoding or, with sniff, detected from a gzip header
+// at the start of the body. Any other content coding is an error.
+func isGzipLog(h http.Header, br *bufio.Reader, sniff bool) (bool, error) {
+	var codings []string
+	for _, v := range h.Values("Content-Encoding") {
+		for tok := range strings.SplitSeq(v, ",") {
+			tok = strings.ToLower(strings.TrimSpace(tok))
+			if tok != "" && tok != "identity" {
+				codings = append(codings, tok)
+			}
+		}
+	}
+	switch {
+	case len(codings) == 1 && (codings[0] == "gzip" || codings[0] == "x-gzip"):
+		return true, nil
+	case len(codings) > 0:
+		return false, fmt.Errorf("fetching logs: unsupported Content-Encoding %q", strings.Join(codings, ", "))
+	case !sniff:
+		return false, nil
+	}
+	// Magic, deflate method and no reserved flag bits: a plain log that only
+	// happens to start with the magic stays plain. A read error here
+	// surfaces again when the body is read.
+	head, _ := br.Peek(4)
+	return len(head) == 4 && head[0] == 0x1f && head[1] == 0x8b && head[2] == 8 && head[3]&0xe0 == 0, nil
 }
 
 // parseContentRange parses "bytes first-last/size" ("*" size returns -1).
@@ -587,7 +761,7 @@ func readTail(r io.Reader, keep, limit int64) ([]byte, int64, error) {
 		if n > 0 {
 			total += int64(n)
 			if total > limit {
-				return nil, total, fmt.Errorf("log is larger than %d bytes and the log server does not support range requests", limit)
+				return nil, total, fmt.Errorf("log is larger than %d bytes uncompressed and its tail could not be fetched with a range request", limit)
 			}
 			buf = append(buf, chunk[:n]...)
 			if keep > 0 && int64(len(buf)) > 2*keep {

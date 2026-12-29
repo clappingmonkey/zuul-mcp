@@ -1,6 +1,8 @@
 package client
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/clappingmonkey/zuul-mcp/internal/config"
 	"github.com/clappingmonkey/zuul-mcp/internal/models"
@@ -421,8 +424,23 @@ func TestSendsTokenTo_IPv6Zone(t *testing.T) {
 	}
 }
 
+// servePlainProbe answers the client's "bytes=0-3" probe of a plain text log
+// of the given size ("*" if unknown) and reports whether r was that probe.
+func servePlainProbe(w http.ResponseWriter, r *http.Request, size string) bool {
+	if r.Header.Get("Range") != "bytes=0-3" {
+		return false
+	}
+	w.Header().Set("Content-Range", "bytes 0-3/"+size)
+	w.WriteHeader(http.StatusPartialContent)
+	fmt.Fprint(w, "line")
+	return true
+}
+
 func TestGetBuildLogs_RangeResponse(t *testing.T) {
 	c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if servePlainProbe(w, r, "1010") {
+			return
+		}
 		w.Header().Set("Content-Range", "bytes 990-1009/1010")
 		w.WriteHeader(http.StatusPartialContent)
 		fmt.Fprint(w, "tial line\nlast line\n")
@@ -573,6 +591,10 @@ func TestGetBuildLogs_PartialContent(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				_, size, _ := strings.Cut(tt.contentRange, "/")
+				if servePlainProbe(w, r, size) {
+					return
+				}
 				if tt.contentRange != "" {
 					w.Header().Set("Content-Range", tt.contentRange)
 				}
@@ -596,6 +618,376 @@ func TestGetBuildLogs_PartialContent(t *testing.T) {
 				t.Errorf("got %q (truncated=%v), want %q (truncated=%v)", logs.Content, logs.Truncated, tt.want, tt.truncated)
 			}
 		})
+	}
+}
+
+func gzipBytes(t *testing.T, s string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write([]byte(s)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// serveRange answers a "bytes=-N" or "bytes=A-B" Range request for body with
+// a 206, as a static file server would.
+func serveRange(t *testing.T, w http.ResponseWriter, rng string, body []byte) {
+	t.Helper()
+	spec := strings.TrimPrefix(rng, "bytes=")
+	first, last, _ := strings.Cut(spec, "-")
+	start, end := 0, len(body)-1
+	if first == "" {
+		n, err := strconv.Atoi(last)
+		if err != nil {
+			t.Errorf("unexpected Range %q", rng)
+		}
+		start = max(len(body)-n, 0)
+	} else {
+		var err error
+		if start, err = strconv.Atoi(first); err != nil {
+			t.Errorf("unexpected Range %q", rng)
+		}
+		if end, err = strconv.Atoi(last); err != nil {
+			t.Errorf("unexpected Range %q", rng)
+		}
+		end = min(end, len(body)-1)
+	}
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
+	w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write(body[start : end+1])
+}
+
+// A log server that stores job-output.txt gzipped sends it gzipped despite
+// Accept-Encoding: identity, so a Range covers compressed bytes. The client
+// must fetch the whole file and decompress it instead of returning that range.
+func TestGetBuildLogs_GzipLog(t *testing.T) {
+	const text = "aaa\nbbb\nLAST\n"
+	gz := gzipBytes(t, text)
+	tests := []struct {
+		name         string
+		encoding     string // Content-Encoding to send, if any
+		honourRange  bool   // answer a Range request with 206
+		max          int64
+		want         string
+		truncated    bool
+		wantUnranged int32
+		wantProbes   int32
+	}{
+		{name: "declared, range of the tail", encoding: "gzip", honourRange: true, max: 5, want: "LAST\n", truncated: true, wantUnranged: 1},
+		{name: "declared, range ignored", encoding: "gzip", max: 5, want: "LAST\n", truncated: true},
+		{name: "declared, whole file fits", encoding: "gzip", honourRange: true, max: 100, want: text, wantUnranged: 1},
+		{name: "undeclared, range of the tail", honourRange: true, max: 5, want: "LAST\n", truncated: true, wantUnranged: 1, wantProbes: 1},
+		{name: "identity, range of the tail", encoding: "identity", honourRange: true, max: 5, want: "LAST\n", truncated: true, wantUnranged: 1, wantProbes: 1},
+		{name: "undeclared, range covers whole file", honourRange: true, max: 100, want: text, wantUnranged: 1},
+		{name: "undeclared, range ignored", max: 5, want: "LAST\n", truncated: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var unranged, probes atomic.Int32
+			c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Accept-Encoding"); got != "identity" {
+					t.Errorf("Accept-Encoding = %q, want identity", got)
+				}
+				if tt.encoding != "" {
+					w.Header().Set("Content-Encoding", tt.encoding)
+				}
+				rng := r.Header.Get("Range")
+				if rng == "bytes=0-3" {
+					probes.Add(1)
+				}
+				switch {
+				case rng == "":
+					unranged.Add(1)
+				case tt.honourRange:
+					serveRange(t, w, rng, gz)
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+				_, _ = w.Write(gz)
+			})
+			logs, err := c.GetBuildLogs(context.Background(), "t", "b", tt.max)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if logs.Content != tt.want || logs.Truncated != tt.truncated {
+				t.Errorf("got %q (truncated=%v), want %q (truncated=%v)", logs.Content, logs.Truncated, tt.want, tt.truncated)
+			}
+			if got := unranged.Load(); got != tt.wantUnranged {
+				t.Errorf("unranged requests = %d, want %d", got, tt.wantUnranged)
+			}
+			if got := probes.Load(); got != tt.wantProbes {
+				t.Errorf("probe requests = %d, want %d", got, tt.wantProbes)
+			}
+		})
+	}
+}
+
+// A plain text log whose tail is served as a 206 costs one small probe of the
+// file start and is returned as is.
+func TestGetBuildLogs_PlainRangeProbesFileStart(t *testing.T) {
+	body := []byte("aaa\nbbb\nLAST\n")
+	var probes atomic.Int32
+	c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-3" {
+			probes.Add(1)
+		}
+		serveRange(t, w, r.Header.Get("Range"), body)
+	})
+	logs, err := c.GetBuildLogs(context.Background(), "t", "b", 5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if logs.Content != "LAST\n" || !logs.Truncated {
+		t.Errorf("got %+v", logs)
+	}
+	if got := probes.Load(); got != 1 {
+		t.Errorf("probe requests = %d, want 1", got)
+	}
+}
+
+// The probe must not wait for a connection the tail response still holds.
+func TestGetBuildLogs_ProbeWithOneConnection(t *testing.T) {
+	body := []byte("aaa\nbbb\nLAST\n")
+	logSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveRange(t, w, r.Header.Get("Range"), body)
+	}))
+	t.Cleanup(logSrv.Close)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"uuid":"b","log_url":%q}`, logSrv.URL+"/logs/b/")
+	}))
+	t.Cleanup(api.Close)
+	hc := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1}}
+	c := NewWithHTTPClient(&config.Config{ZuulURL: api.URL}, hc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	logs, err := c.GetBuildLogs(ctx, "t", "b", 5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if logs.Content != "LAST\n" || !logs.Truncated {
+		t.Errorf("got %+v", logs)
+	}
+}
+
+// When a tail range does not show whether the log is gzip, a probe response
+// that is cut short or is not the start of the file must fail the call rather
+// than let compressed bytes through as text.
+func TestGetBuildLogs_ProbeResponses(t *testing.T) {
+	gz := gzipBytes(t, "aaa\nbbb\nLAST\n")
+	tests := []struct {
+		name    string
+		probe   func(w http.ResponseWriter)
+		want    string
+		wantErr string
+	}{
+		{name: "valid range", probe: func(w http.ResponseWriter) {
+			serveRange(t, w, "bytes=0-3", gz)
+		}, want: "LAST\n"},
+		{name: "range ignored", probe: func(w http.ResponseWriter) {
+			_, _ = w.Write(gz)
+		}, want: "LAST\n"},
+		{name: "range not at the start", probe: func(w http.ResponseWriter) {
+			serveRange(t, w, "bytes=4-7", gz)
+		}, wantErr: "invalid Content-Range"},
+		{name: "range without Content-Range", probe: func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(gz[:4])
+		}, wantErr: "invalid Content-Range"},
+		{name: "range body shorter than Content-Range", probe: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-3/%d", len(gz)))
+			w.Header().Set("Content-Length", "2")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(gz[:2])
+		}, wantErr: "does not match its Content-Range"},
+		{name: "range body longer than Content-Range", probe: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-3/%d", len(gz)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(gz[:5])
+		}, wantErr: "does not match its Content-Range"},
+		{name: "range body cut short", probe: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-3/%d", len(gz)))
+			w.Header().Set("Content-Length", "4")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(gz[:2])
+		}, wantErr: "reading the start of the log"},
+		{name: "whole file cut short", probe: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+			_, _ = w.Write(gz[:2])
+		}, wantErr: "reading the start of the log"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch rng := r.Header.Get("Range"); rng {
+				case "bytes=0-3":
+					tt.probe(w)
+				case "":
+					_, _ = w.Write(gz)
+				default:
+					serveRange(t, w, rng, gz)
+				}
+			})
+			logs, err := c.GetBuildLogs(context.Background(), "t", "b", 5)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("err = %v, want it to contain %q (logs %+v)", err, tt.wantErr, logs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if logs.Content != tt.want {
+				t.Errorf("got %q, want %q", logs.Content, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetBuildLogs_BadGzipLog(t *testing.T) {
+	gz := gzipBytes(t, strings.Repeat("line\n", 1000))
+	badSum := append(append([]byte{}, gz[:len(gz)-8]...), 0, 0, 0, 0, 0, 0, 0, 0)
+	tests := []struct {
+		name        string
+		encoding    string
+		body        []byte
+		honourRange bool
+		wantErr     string
+	}{
+		{name: "declared but not gzip", encoding: "gzip", body: []byte("plain text\n"), wantErr: "gzip: invalid header"},
+		{name: "truncated stream", encoding: "gzip", body: gz[:len(gz)/2], wantErr: "unexpected EOF"},
+		{name: "corrupt checksum", encoding: "gzip", body: badSum, wantErr: "gzip: invalid checksum"},
+		{name: "corrupt checksum behind a range", encoding: "gzip", body: badSum, honourRange: true, wantErr: "gzip: invalid checksum"},
+		{name: "undeclared truncated stream", body: gz[:len(gz)/2], wantErr: "unexpected EOF"},
+		{name: "unsupported encoding", encoding: "br", body: []byte("x\n"), wantErr: "unsupported Content-Encoding"},
+		{name: "stacked encodings", encoding: "gzip, gzip", body: gz, wantErr: "unsupported Content-Encoding"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if tt.encoding != "" {
+					w.Header().Set("Content-Encoding", tt.encoding)
+				}
+				if rng := r.Header.Get("Range"); rng != "" && tt.honourRange {
+					serveRange(t, w, rng, tt.body)
+					return
+				}
+				_, _ = w.Write(tt.body)
+			})
+			logs, err := c.GetBuildLogs(context.Background(), "t", "b", 100)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("err = %v, want it to contain %q (logs %+v)", err, tt.wantErr, logs)
+			}
+		})
+	}
+}
+
+func TestGetBuildLogs_GzipContentEncodingForms(t *testing.T) {
+	const text = "one\ntwo\n"
+	gz := gzipBytes(t, text)
+	tests := []struct {
+		name   string
+		values []string
+	}{
+		{name: "upper case", values: []string{"GZIP"}},
+		{name: "spaces", values: []string{" gzip "}},
+		{name: "x-gzip", values: []string{"x-gzip"}},
+		{name: "identity listed too", values: []string{"identity, gzip"}},
+		{name: "empty elements", values: []string{"", " , gzip ,"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header()["Content-Encoding"] = tt.values
+				_, _ = w.Write(gz)
+			})
+			logs, err := c.GetBuildLogs(context.Background(), "t", "b", 100)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if logs.Content != text {
+				t.Errorf("Content = %q, want %q", logs.Content, text)
+			}
+		})
+	}
+}
+
+// An undeclared plain log that merely starts with the gzip magic is not
+// mistaken for gzip.
+func TestGetBuildLogs_PlainLogStartingWithGzipMagic(t *testing.T) {
+	const body = "\x1f\x8bplain log\n"
+	c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Encoding"] = []string{"", ""}
+		fmt.Fprint(w, body)
+	})
+	logs, err := c.GetBuildLogs(context.Background(), "t", "b", 100)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if logs.Content != "\x1f?plain log\n" {
+		t.Errorf("Content = %q", logs.Content)
+	}
+}
+
+// Gzip members that decode to nothing still count against the cap on the
+// compressed bytes.
+func TestGetBuildLogs_GzipLogEmptyMembersOverCap(t *testing.T) {
+	var member bytes.Buffer
+	zw := gzip.NewWriter(&member)
+	zw.Extra = make([]byte, 65535)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		for written := 0; written <= maxLogDownload; written += member.Len() {
+			if _, err := w.Write(member.Bytes()); err != nil {
+				return
+			}
+		}
+	})
+	_, err := c.GetBuildLogs(context.Background(), "t", "b", 100)
+	if !errors.Is(err, errCompressedLogTooLarge) {
+		t.Errorf("err = %v, want %v", err, errCompressedLogTooLarge)
+	}
+}
+
+func TestCappedReader(t *testing.T) {
+	got, err := io.ReadAll(&cappedReader{r: strings.NewReader("abcd"), n: 4})
+	if err != nil || string(got) != "abcd" {
+		t.Errorf("exactly at the cap: got %q, %v", got, err)
+	}
+	got, err = io.ReadAll(&cappedReader{r: strings.NewReader("abcde"), n: 4})
+	if !errors.Is(err, errCompressedLogTooLarge) || string(got) != "abcd" {
+		t.Errorf("over the cap: got %q, %v", got, err)
+	}
+}
+
+// The size cap applies to the decompressed log, so a small compressed body
+// cannot expand without bound.
+func TestGetBuildLogs_GzipLogOverCap(t *testing.T) {
+	c, _ := logFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		zw, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		zeros := make([]byte, 1<<20)
+		for written := 0; written <= maxLogDownload; written += len(zeros) {
+			if _, err := zw.Write(zeros); err != nil {
+				return
+			}
+		}
+		_ = zw.Close()
+	})
+	_, err := c.GetBuildLogs(context.Background(), "t", "b", 100)
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("err = %v, want size cap error", err)
 	}
 }
 
