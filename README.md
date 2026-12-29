@@ -100,7 +100,7 @@ Configuration can be done via environment variables or an env file:
 |----------|----------|-------------|
 | `ZUUL_URL` | Yes | Base URL of your Zuul instance (e.g., `https://zuul.example.com`) |
 | `ZUUL_DEFAULT_TENANT` | No | Default tenant to use if not specified in tool calls |
-| `ZUUL_AUTH_TOKEN` | No | JWT Bearer token for write tools (create/delete autohold, enqueue, dequeue, promote). Without it the write tools are not offered |
+| `ZUUL_AUTH_TOKEN` | No | JWT Bearer token for write tools (create/delete autohold, enqueue, dequeue, promote). Without it the write tools are not offered. When set, it is sent with every API request and with build log requests whose `log_url` has the same origin (scheme, host and port) as `ZUUL_URL`; logs on any other origin are fetched without it. Write an internationalized `ZUUL_URL` host in punycode (`xn--...`): a non-ASCII host, in `ZUUL_URL` or in `log_url`, never counts as the same origin, so such log requests do not carry the token and API redirects are refused |
 | `ZUUL_READ_ONLY` | No | Set to `true` to hide the write tools even when `ZUUL_AUTH_TOKEN` is set (same as `-read-only`) |
 | `ZUUL_TRANSPORT` | No | Transport mode: `stdio` (default), `http`, or `sse` (deprecated) |
 | `ZUUL_HTTP_PORT` | No | HTTP/SSE server port (default: `8080`) |

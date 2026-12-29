@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -27,7 +28,10 @@ type Client struct {
 	// logClient fetches build logs from log storage. It never carries the
 	// Zuul token, so it may follow redirects to other hosts.
 	logClient *http.Client
-	authToken string
+	// authLogClient fetches build logs served from the Zuul origin with the
+	// Zuul token, so like httpClient it never leaves that origin.
+	authLogClient *http.Client
+	authToken     string
 }
 
 // New creates a new Zuul API client.
@@ -41,6 +45,10 @@ func New(cfg *config.Config) *Client {
 		logClient: &http.Client{
 			Timeout:       60 * time.Second,
 			CheckRedirect: checkRedirect(false),
+		},
+		authLogClient: &http.Client{
+			Timeout:       60 * time.Second,
+			CheckRedirect: checkRedirect(true),
 		},
 		authToken: cfg.AuthToken,
 	}
@@ -62,13 +70,41 @@ func checkRedirect(sameOrigin bool) func(*http.Request, []*http.Request) error {
 				return fmt.Errorf("refusing redirect from https to %s://%s", req.URL.Scheme, req.URL.Host)
 			}
 		}
-		if sameOrigin && (req.URL.Scheme != first.Scheme ||
-			!strings.EqualFold(req.URL.Hostname(), first.Hostname()) ||
-			effectivePort(req.URL) != effectivePort(first)) {
+		if sameOrigin && !isSameOrigin(req.URL, first) {
 			return fmt.Errorf("refusing redirect to another origin (%s://%s)", req.URL.Scheme, req.URL.Host)
 		}
 		return nil
 	}
+}
+
+// isSameOrigin reports whether a and b share scheme, host and port.
+func isSameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		isSameHost(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+// isSameHost compares two URL hostnames. IP literals compare by address,
+// with any IPv6 zone matched exactly, since zone names are case-sensitive.
+// Names must be ASCII: Unicode case folding is broader than IDNA mapping
+// (σ and ς fold together but are different domains), so an IDN never
+// counts as the same host. Use its punycode form in ZUUL_URL.
+func isSameHost(a, b string) bool {
+	ipA, errA := netip.ParseAddr(a)
+	ipB, errB := netip.ParseAddr(b)
+	if errA == nil || errB == nil {
+		return errA == nil && errB == nil && ipA == ipB
+	}
+	return isASCII(a) && isASCII(b) && strings.EqualFold(a, b)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // effectivePort returns u's port, filling in the scheme's default.
@@ -89,12 +125,32 @@ func effectivePort(u *url.URL) string {
 }
 
 // NewWithHTTPClient creates a new Zuul API client with a custom HTTP client,
-// used for both API and log requests.
+// used for both API and log requests. Requests that carry the Zuul token use
+// a copy of it that also enforces the same-origin redirect policy.
 func NewWithHTTPClient(cfg *config.Config, httpClient *http.Client) *Client {
 	c := New(cfg)
-	c.httpClient = httpClient
+	c.httpClient = withSameOriginRedirects(httpClient)
 	c.logClient = httpClient
+	c.authLogClient = c.httpClient
 	return c
+}
+
+// withSameOriginRedirects returns a copy of hc whose redirects must pass
+// checkRedirect(true) before hc's own CheckRedirect, if any, is consulted.
+func withSameOriginRedirects(hc *http.Client) *http.Client {
+	clone := *hc
+	own := hc.CheckRedirect
+	sameOrigin := checkRedirect(true)
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := sameOrigin(req, via); err != nil {
+			return err
+		}
+		if own != nil {
+			return own(req, via)
+		}
+		return nil
+	}
+	return &clone
 }
 
 // doRequest performs an HTTP request with optional authentication.
@@ -361,9 +417,11 @@ const maxLogDownload = 100 << 20
 // When the log is cut, output starts at the next line boundary. If the kept
 // tail holds no complete line, the partial line is returned as is.
 //
-// The Zuul API token is never sent to the log server: logs live on separate
-// storage (Swift, S3, a web server) that does not use Zuul's JWTs, and
-// sending it would leak the credential to whatever host log_url points at.
+// The Zuul API token is sent only when log_url has the same origin as the
+// Zuul URL, where zuul-web or the proxy in front of it may require it, and
+// redirects away from that origin are then refused. Logs anywhere else
+// (Swift, S3, another web server) are fetched without it, so the credential
+// never leaks to whatever host log_url points at.
 func (c *Client) GetBuildLogs(ctx context.Context, tenant, uuid string, maxBytes int64) (*BuildLog, error) {
 	if maxBytes <= 0 || maxBytes > maxLogDownload {
 		return nil, fmt.Errorf("maxBytes must be between 1 and %d", maxLogDownload)
@@ -382,13 +440,14 @@ func (c *Client) GetBuildLogs(ctx context.Context, tenant, uuid string, maxBytes
 	}
 	base.Fragment = ""
 	logURL := base.JoinPath("job-output.txt").String()
+	withToken := c.sendsTokenTo(base)
 
 	// One extra byte tells whether the kept tail starts on a line boundary.
 	want := maxBytes + 1
-	tail, atStart, err := c.fetchLogTail(ctx, logURL, want, true)
+	tail, atStart, err := c.fetchLogTail(ctx, logURL, want, true, withToken)
 	if errors.Is(err, errRangeNotSatisfiable) {
 		// Retry without Range; readTail still keeps only the last want bytes.
-		tail, atStart, err = c.fetchLogTail(ctx, logURL, want, false)
+		tail, atStart, err = c.fetchLogTail(ctx, logURL, want, false, withToken)
 	}
 	if errors.Is(err, errLogNotFound) {
 		return nil, fmt.Errorf("logs not available for build %s", uuid)
@@ -406,10 +465,21 @@ var (
 	errLogNotFound         = errors.New("log not found")
 )
 
+// sendsTokenTo reports whether the Zuul token may be sent to logURL: a token
+// is configured and logURL has the same origin as the Zuul URL.
+func (c *Client) sendsTokenTo(logURL *url.URL) bool {
+	if c.authToken == "" {
+		return false
+	}
+	zuul, err := url.Parse(c.baseURL)
+	return err == nil && isSameOrigin(logURL, zuul)
+}
+
 // fetchLogTail returns at most the last want bytes of logURL and reports
 // whether they start at offset 0. With useRange it asks the server for only
 // those bytes; either way no more than about 2*want bytes are held in memory.
-func (c *Client) fetchLogTail(ctx context.Context, logURL string, want int64, useRange bool) ([]byte, bool, error) {
+// With withToken it sends the Zuul token and stays on logURL's origin.
+func (c *Client) fetchLogTail(ctx context.Context, logURL string, want int64, useRange, withToken bool) ([]byte, bool, error) {
 	if want <= 0 {
 		return nil, false, errors.New("fetching logs: want must be positive")
 	}
@@ -423,7 +493,12 @@ func (c *Client) fetchLogTail(ctx context.Context, logURL string, want int64, us
 	// Ask for the raw bytes so the Range applies to what is stored.
 	req.Header.Set("Accept-Encoding", "identity")
 
-	resp, err := c.logClient.Do(req)
+	client := c.logClient
+	if withToken {
+		req.Header.Set("Authorization", "Bearer "+c.authToken)
+		client = c.authLogClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, false, fmt.Errorf("fetching logs: %w", err)
 	}

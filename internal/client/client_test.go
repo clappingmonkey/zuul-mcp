@@ -191,7 +191,8 @@ func logFixture(t *testing.T, logHandler http.HandlerFunc) (*Client, *http.Reque
 	return New(&config.Config{ZuulURL: api.URL, AuthToken: "secret-token"}), got
 }
 
-func TestGetBuildLogs_NeverSendsToken(t *testing.T) {
+func TestGetBuildLogs_NoTokenToOtherOrigin(t *testing.T) {
+	// Same host (127.0.0.1) as the API but another port: another origin.
 	c, got := logFixture(t, func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, "ok\n")
 	})
@@ -206,6 +207,217 @@ func TestGetBuildLogs_NeverSendsToken(t *testing.T) {
 	}
 	if r := got.Header.Get("Range"); r != "bytes=-1001" {
 		t.Errorf("Range = %q, want bytes=-1001 (one extra byte to find the line boundary)", r)
+	}
+}
+
+// sameOriginLogServer serves a build whose log_url is on the Zuul origin and
+// passes log requests to logHandler.
+func sameOriginLogServer(t *testing.T, logHandler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"uuid":"b","log_url":%q}`, "http://"+r.Host+"/logs/b/")
+			return
+		}
+		logHandler(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestGetBuildLogs_SendsTokenToZuulOrigin(t *testing.T) {
+	var auths []string
+	srv := sameOriginLogServer(t, func(w http.ResponseWriter, r *http.Request) {
+		auths = append(auths, r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") != "Bearer secret-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Range") != "" {
+			// Force the un-ranged fallback so both requests are checked.
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		fmt.Fprint(w, "ok\n")
+	})
+	c := New(&config.Config{ZuulURL: srv.URL, AuthToken: "secret-token"})
+	logs, err := c.GetBuildLogs(context.Background(), "t", "b", 1000)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if logs.Content != "ok\n" {
+		t.Errorf("content = %q", logs.Content)
+	}
+	if len(auths) != 2 || auths[0] != "Bearer secret-token" || auths[1] != "Bearer secret-token" {
+		t.Errorf("log requests carried Authorization %q, want the token on both", auths)
+	}
+}
+
+func TestGetBuildLogs_SameOriginWithoutToken(t *testing.T) {
+	var auth atomic.Value
+	srv := sameOriginLogServer(t, func(w http.ResponseWriter, r *http.Request) {
+		auth.Store(r.Header.Get("Authorization"))
+		fmt.Fprint(w, "ok\n")
+	})
+	c := New(&config.Config{ZuulURL: srv.URL})
+	if _, err := c.GetBuildLogs(context.Background(), "t", "b", 1000); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if h := auth.Load(); h != "" {
+		t.Errorf("log server received Authorization %q", h)
+	}
+}
+
+func TestGetBuildLogs_TokenNotFollowedToOtherOrigin(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, "ok\n")
+	}))
+	defer other.Close()
+	srv := sameOriginLogServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+	})
+	c := New(&config.Config{ZuulURL: srv.URL, AuthToken: "secret-token"})
+	_, err := c.GetBuildLogs(context.Background(), "t", "b", 1000)
+	if err == nil || !strings.Contains(err.Error(), "another origin") {
+		t.Errorf("err = %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("other origin received %d requests", n)
+	}
+}
+
+func TestSendsTokenTo(t *testing.T) {
+	c := New(&config.Config{ZuulURL: "https://zuul.example/zuul", AuthToken: "secret-token"})
+	tests := []struct {
+		logURL string
+		want   bool
+	}{
+		{"https://zuul.example/logs/b/", true},
+		{"https://ZUUL.example:443/logs/b/", true},
+		{"https://zuul.example:8443/logs/b/", false},
+		{"http://zuul.example/logs/b/", false},
+		{"https://logs.zuul.example/b/", false},
+		{"https://evil.example/zuul.example/", false},
+	}
+	for _, tt := range tests {
+		u, err := url.Parse(tt.logURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.sendsTokenTo(u); got != tt.want {
+			t.Errorf("sendsTokenTo(%s) = %v, want %v", tt.logURL, got, tt.want)
+		}
+	}
+	noToken := New(&config.Config{ZuulURL: "https://zuul.example"})
+	if noToken.sendsTokenTo(&url.URL{Scheme: "https", Host: "zuul.example"}) {
+		t.Error("sendsTokenTo without a token = true")
+	}
+
+	// σ and ς fold together but are different domains under IDNA, so a
+	// Unicode hostname never counts as the Zuul origin.
+	idn := New(&config.Config{ZuulURL: "https://σ.example", AuthToken: "secret-token"})
+	for _, logURL := range []string{"https://ς.example/logs/", "https://σ.example/logs/"} {
+		u, err := url.Parse(logURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idn.sendsTokenTo(u) {
+			t.Errorf("sendsTokenTo(%s) with an IDN ZUUL_URL = true", logURL)
+		}
+	}
+}
+
+func TestNewWithHTTPClient_TokenNotFollowedToOtherOrigin(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, "ok\n")
+	}))
+	defer other.Close()
+	srv := sameOriginLogServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	})
+	// A plain client follows redirects anywhere; the token must still not.
+	c := NewWithHTTPClient(&config.Config{ZuulURL: srv.URL, AuthToken: "secret-token"}, &http.Client{})
+	_, err := c.GetBuildLogs(context.Background(), "t", "b", 1000)
+	if err == nil || !strings.Contains(err.Error(), "another origin") {
+		t.Errorf("err = %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("other origin received %d requests", n)
+	}
+}
+
+func TestWithSameOriginRedirects_KeepsOwnPolicy(t *testing.T) {
+	var ownCalls int
+	hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		ownCalls++
+		return http.ErrUseLastResponse
+	}}
+	wrapped := withSameOriginRedirects(hc)
+	if wrapped == hc {
+		t.Fatal("withSameOriginRedirects returned the caller's client")
+	}
+	first := &http.Request{URL: &url.URL{Scheme: "https", Host: "zuul.example"}}
+
+	other := &http.Request{URL: &url.URL{Scheme: "https", Host: "zuul.example:8443"}}
+	if err := wrapped.CheckRedirect(other, []*http.Request{first}); err == nil || !strings.Contains(err.Error(), "another origin") {
+		t.Errorf("cross-origin redirect: err = %v, want another origin", err)
+	}
+	if ownCalls != 0 {
+		t.Errorf("caller's policy ran %d times before the origin check refused", ownCalls)
+	}
+
+	same := &http.Request{URL: &url.URL{Scheme: "https", Host: "zuul.example", Path: "/x"}}
+	if err := wrapped.CheckRedirect(same, []*http.Request{first}); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Errorf("same-origin redirect: err = %v, want the client's own ErrUseLastResponse", err)
+	}
+
+	// The caller's client still runs only its own policy.
+	if err := hc.CheckRedirect(other, []*http.Request{first}); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Errorf("caller's client: err = %v, want its own ErrUseLastResponse", err)
+	}
+}
+
+func TestIsSameHost(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want bool
+	}{
+		{"zuul.example", "ZUUL.example", true},
+		{"zuul.example", "zuul.example.", false},
+		{"::1", "0:0:0:0:0:0:0:1", true},
+		{"fe80::1%en0", "fe80::1%en0", true},
+		{"fe80::1%en0", "fe80::1%EN0", false},
+		{"fe80::1%en0", "fe80::1", false},
+		{"127.0.0.1", "::ffff:127.0.0.1", false},
+		{"127.0.0.1", "localhost", false},
+		{"σ.example", "ς.example", false},
+		{"σ.example", "σ.example", false},
+	}
+	for _, tt := range tests {
+		if got := isSameHost(tt.a, tt.b); got != tt.want {
+			t.Errorf("isSameHost(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
+	}
+}
+
+func TestSendsTokenTo_IPv6Zone(t *testing.T) {
+	c := New(&config.Config{ZuulURL: "http://[fe80::1%25en0]", AuthToken: "secret-token"})
+	for logURL, want := range map[string]bool{
+		"http://[fe80::1%25en0]/logs/": true,
+		"http://[fe80::1%25EN0]/logs/": false,
+	} {
+		u, err := url.Parse(logURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.sendsTokenTo(u); got != want {
+			t.Errorf("sendsTokenTo(%s) = %v, want %v", logURL, got, want)
+		}
 	}
 }
 
